@@ -1,10 +1,10 @@
 # Secure Wipe Tool
 
-Кроссплатформенное настольное приложение на C++20 и Qt 6 Widgets для перезаписи и безвозвратного удаления файлов и каталогов под **Linux** и **Windows**.
+Кроссплатформенное настольное приложение на C++20 для перезаписи и безвозвратного удаления файлов и каталогов под **Linux** и **Windows** без зависимости от Qt.
 
 ## Возможности
 
-- Выбор отдельных файлов и каталогов через диалоги и drag-and-drop.
+- Выбор отдельных файлов и каталогов через нативные системные диалоги (`IFileOpenDialog` на Windows, `zenity` / `kdialog` на Linux) и drag-and-drop прямо в окно приложения.
 - Профили перезаписи:
   - 1 проход случайными байтами (CSPRNG);
   - 2 прохода (случайные байты + финальное обнуление);
@@ -15,12 +15,12 @@
 - Встроенные предохранители от случайного выбора системных и корневых каталогов.
 - Использование системного CSPRNG (`BCryptGenRandom` на Windows, `getrandom` / `/dev/urandom` на Linux) и гарантированное зануление рабочих буферов в памяти (`SecureZeroMemory` / `explicit_bzero`).
 - Платформенная обработка:
-  - **Linux:** `O_NOFOLLOW` + проверка `fstat` против атак по симлинкам, `fdatasync`/`fsync`, усечение, переименование перед `unlink` и синхронизация родительского каталога.
+  - **Linux:** `O_NOFOLLOW` + проверка `fstat` (включая `st_dev`/`st_ino`) против атак по симлинкам, `fdatasync`/`fsync`, усечение, переименование перед `unlink` и синхронизация родительского каталога.
   - **Windows:** полная поддержка Unicode и длинных путей (`\\?\`), работа через `CreateFileW` с проверкой `FILE_ATTRIBUTE_REPARSE_POINT`, `FlushFileBuffers`, обнаружение, перезапись и удаление альтернативных потоков данных (NTFS ADS).
 
 ## Архитектура
 
-Логика затирания и системные вызовы полностью изолированы от графического интерфейса и собираются в отдельную статическую библиотеку `swcore` без зависимостей от Qt:
+Логика затирания и платформенные системные вызовы полностью изолированы от графического интерфейса и собираются в отдельную статическую библиотеку `swcore`. Слой GUI построен на **Dear ImGui + GLFW + OpenGL 3** и взаимодействует с ядром через отдельный рабочий поток (`std::jthread`) и потокобезопасную очередь событий:
 
 ```text
 ├── CMakeLists.txt
@@ -33,11 +33,11 @@
 │   ├── types.hpp            # Базовые структуры и профили
 │   └── wipe_engine.hpp      # Планировщик обхода и движок затирания
 ├── src/core/                # Реализация swcore (platform_linux.cpp / platform_win.cpp)
-├── src/gui/                 # Интерфейс Qt 6 Widgets и контроллер рабочего потока (std::jthread)
+├── src/gui/                 # Интерфейс Dear ImGui + GLFW и нативные файловые диалоги
 └── tests/                   # Модульные и интеграционные тесты swcore (Catch2)
 ```
 
-Операции ввода-вывода выполняются в отдельном рабочем потоке (`std::jthread`), прогресс и статусы файлов передаются в UI потокобезопасно через очередь событий Qt, а отмена обрабатывается кооперативно через `std::stop_token` между блоками и проходами.
+Отмена операции обрабатывается кооперативно через `std::stop_token` между блоками и проходами, а обновление окна инициируется из рабочего потока через `glfwPostEmptyEvent()`.
 
 ## Сборка
 
@@ -45,8 +45,8 @@
 
 - Компилятор с поддержкой C++20 (GCC 12+, Clang 15+, MSVC 2022)
 - CMake 3.21+
-- Qt 6 (компонент `Widgets`) — только для сборки GUI
-- Catch2 v3 (используется системный пакет либо загружается через `FetchContent` при `-DSWT_BUILD_TESTS=ON`)
+- OpenGL (на Windows входит в SDK; на Linux: `libgl-dev` + заголовки X11/Wayland для GLFW либо системный пакет `libglfw3-dev`)
+- Зависимости `GLFW 3.4`, `Dear ImGui` и `Catch2 v3` подключаются автоматически через `FetchContent` (при наличии системных пакетов `glfw3` / `Catch2` используются они)
 
 ### Linux
 
@@ -67,37 +67,36 @@ cmake --build build-asan --parallel
 ctest --test-dir build-asan --output-on-failure
 ```
 
+Для системных диалогов выбора файлов на Linux используются `zenity` или `kdialog` (drag-and-drop работает независимо от их наличия).
+
 ### Windows
 
-С MinGW (комплект Qt 6) и Ninja:
+С MSVC (Visual Studio 2022) — сборка одного автономного `secure-wipe-tool.exe` без внешних DLL:
 
 ```powershell
-cmake -S . -B build -G Ninja `
-  -DCMAKE_PREFIX_PATH="C:/Qt/6.x.x/mingw_64" `
-  -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
-ctest --test-dir build --output-on-failure
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DSWT_STATIC_RUNTIME=ON
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
 ```
 
-Если путь к репозиторию на Windows содержит кириллицу, для сборки GUI с `moc` используйте отдельный ASCII-каталог сборки (например, `-B C:/build/secure-wipe-tool`).
-
-С MSVC (Visual Studio 2022) для ядра и тестов с `AddressSanitizer`:
+Сборка ядра и тестов под MSVC с `AddressSanitizer`:
 
 ```powershell
-cmake -S . -B build-msvc `
+cmake -S . -B build-asan -G "Visual Studio 17 2022" -A x64 `
   -DSWT_BUILD_GUI=OFF `
   -DSWT_ENABLE_SANITIZERS=ON
-cmake --build build-msvc --config Debug --parallel
-ctest --test-dir build-msvc -C Debug --output-on-failure
+cmake --build build-asan --config Debug --parallel
+ctest --test-dir build-asan -C Debug --output-on-failure
 ```
 
 ### Основные опции CMake
 
 | Опция | По умолчанию | Назначение |
 | --- | --- | --- |
-| `SWT_BUILD_GUI` | `ON` | Сборка настольного приложения на Qt 6 Widgets |
+| `SWT_BUILD_GUI` | `ON` | Сборка настольного приложения (Dear ImGui + GLFW + OpenGL 3) |
 | `SWT_BUILD_TESTS` | `ON` | Сборка модульных и интеграционных тестов `swcore_tests` |
 | `SWT_ENABLE_SANITIZERS` | `OFF` | Включение `ASan`/`UBSan` (или `ASan` для MSVC) для `swcore` и `swcore_tests` |
+| `SWT_STATIC_RUNTIME` | `ON` | Статическая линковка рантайма C/C++ на Windows для автономного `.exe` |
 
 ## Ограничения
 
